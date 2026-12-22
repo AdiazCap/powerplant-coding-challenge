@@ -49,10 +49,10 @@ Implementations can be submitted in either C# (on .Net 5 or higher) or Python (3
 The payload contains 3 types of data:
  - load: The load is the amount of energy (MWh) that need to be generated during one hour.
  - fuels: based on the cost of the fuels of each powerplant, the merit-order can be determined which is the starting point for deciding which powerplants should be switched on and how much power they will deliver.  Wind-turbine are either switched-on, and in that case generate a certain amount of energy depending on the % of wind, or can be switched off. 
-   - gas(euro/MWh): the price of gas per MWh. Thus if gas is at 6 euro/MWh and if the efficiency of the powerplant is 50% (i.e. 2 units of gas will generate one unit of electricity), the cost of generating 1 MWh is 12 euro.
-   - kerosine(euro/Mwh): the price of kerosine per MWh.
-   - co2(euro/ton): the price of emission allowances (optionally to be taken into account).
-   - wind(%): percentage of wind. Example: if there is on average 25% wind during an hour, a wind-turbine with a Pmax of 4 MW will generate 1MWh of energy.
+    - gas(euro/MWh): the price of gas per MWh. Thus if gas is at 6 euro/MWh and if the efficiency of the powerplant is 50% (i.e. 2 units of gas will generate one unit of electricity), the cost of generating 1 MWh is 12 euro.
+    - kerosine(euro/Mwh): the price of kerosine per MWh.
+    - co2(euro/ton): the price of emission allowances (optionally to be taken into account).
+    - wind(%): percentage of wind. Example: if there is on average 25% wind during an hour, a wind-turbine with a Pmax of 4 MW will generate 1MWh of energy.
  - powerplants: describes the powerplants at disposal to generate the demanded load. For each powerplant is specified:
    - name:
    - type: gasfired, turbojet or windturbine.
@@ -96,4 +96,171 @@ For more info on energy management, check out:
 
 ##### Can an existing solver be used to calculate the unit-commitment
 Implementations should not rely on an external solver and thus contain an algorithm written from scratch (clarified in the text as of version v1.1.0)
+
+## Project implementation
+
+This implementation exposes a Python REST API using FastAPI. The algorithm
+calculates the production plan without using an external solver.
+
+### Requirements
+
+- Python 3.11 or newer.
+- `pip` to install the dependencies.
+
+### Installation
+
+Create and activate a virtual environment, then install the pinned dependencies:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+On Linux or macOS:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### Run the API
+
+```powershell
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8888
+```
+
+The API starts at `http://127.0.0.1:8888`. Interactive Swagger documentation
+is available at `http://127.0.0.1:8888/docs`.
+
+### Run the tests
+
+```powershell
+python -m pytest -q
+```
+
+## `/productionplan` endpoint
+
+The endpoint accepts `POST` requests with JSON content:
+
+```http
+POST /productionplan
+Content-Type: application/json
+```
+
+### Input parameters
+
+The request contains three groups:
+
+| Parameter | Type | Description |
+|---|---:|---|
+| `load` | number | Total demand to produce during one hour, in MW. It must be greater than or equal to zero. |
+| `fuels` | object | Fuel prices and wind percentage. |
+| `powerplants` | list | Available power plants used to cover the demand. |
+
+The `fuels` object accepts these parameters:
+
+| Parameter | Type | Description |
+|---|---:|---|
+| `gas(euro/MWh)` | number | Gas price per MWh. Used by `gasfired` power plants. |
+| `kerosine(euro/MWh)` | number | Kerosine price per MWh. Used by `turbojet` power plants. |
+| `co2(euro/ton)` | number | CO2 emission allowance price per ton. It is validated but not included in the current cost calculation. |
+| `wind(%)` | number | Wind percentage, between 0 and 100. |
+
+Each item in `powerplants` contains:
+
+| Parameter | Type | Description |
+|---|---:|---|
+| `name` | string | Power plant name. |
+| `type` | string | Type: `gasfired`, `turbojet`, or `windturbine`. |
+| `efficiency` | number | Conversion efficiency. It must be greater than zero. |
+| `pmin` | number | Minimum power when the plant is switched on, in MW. It must be greater than or equal to zero. |
+| `pmax` | number | Maximum available power, in MW. It must be greater than or equal to `pmin`. |
+
+`windturbine` plants have zero production cost. When switched on, they
+generate `pmax * wind(%) / 100`. Thermal plants can be switched off or produce
+between `pmin` and `pmax`.
+
+### Request example
+
+```json
+{
+  "load": 120,
+  "fuels": {
+    "gas(euro/MWh)": 13.4,
+    "kerosine(euro/MWh)": 50.8,
+    "co2(euro/ton)": 20,
+    "wind(%)": 60
+  },
+  "powerplants": [
+    {
+      "name": "gas1",
+      "type": "gasfired",
+      "efficiency": 0.5,
+      "pmin": 100,
+      "pmax": 200
+    },
+    {
+      "name": "wind1",
+      "type": "windturbine",
+      "efficiency": 1,
+      "pmin": 0,
+      "pmax": 60
+    }
+  ]
+}
+```
+
+Example with `curl`:
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8888/productionplan" `
+  -H "Content-Type: application/json" `
+  --data-binary "@example_payloads/payload3.json"
+```
+
+### Response format
+
+The response is a list with one entry per power plant:
+
+| Parameter | Type | Description |
+|---|---:|---|
+| `name` | string | Power plant name. |
+| `p` | number | Assigned power in MW. |
+
+For the request above, the response would be:
+
+```json
+[
+  { "name": "wind1", "p": 0.0 },
+  { "name": "gas1", "p": 120.0 }
+]
+```
+
+The sum of `p` must be equal to `load`. All power values are multiples of
+0.1 MW. Switched-off plants appear with `"p": 0.0`.
+
+### Errors
+
+- `422 Unprocessable Entity`: invalid request, impossible demand, or data
+  outside the accepted limits.
+- `500 Internal Server Error`: unexpected internal error.
+
+## Algorithm
+
+The optimizer converts all power values to integer units of 0.1 MW. It
+validates fuel prices, wind percentage, efficiencies, and plant limits, then
+enumerates every possible on/off combination. For each feasible combination,
+it assigns the remaining demand to active plants in marginal-cost order.
+Decimal arithmetic avoids floating-point errors when comparing costs.
+
+The response is ordered by marginal cost. If two plants have the same cost,
+their input order is preserved.
+
+### Limitations
+
+- The search is exhaustive, so its runtime grows exponentially with the number of plants. It is suitable for this challenge but not for a large production fleet.
+- CO2 cost is validated but is not included in the marginal-cost calculation.
+- Every power value must be a multiple of 0.1 MW.
 
